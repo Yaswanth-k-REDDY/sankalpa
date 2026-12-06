@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import {
   AuthSession,
   CoBlessingPod,
@@ -13,14 +13,17 @@ import {
 } from '../types';
 import { createInitialSeedState } from '../data/seedData';
 import { formatINR } from '../utils/auspicious';
+import {
+  authBackend,
+  registryBackend,
+  loadStoredSession,
+  saveStoredSession,
+  type AuthResult,
+  type GoogleAccountProfile,
+  type RegisterPayload,
+} from '../services/backend';
 
 const STORAGE_KEY = 'sankalpa_wedding_state_v1';
-const AUTH_STORAGE_KEY = 'sankalpa_auth_v1';
-
-export const ADMIN_CREDENTIALS = {
-  couple: { pin: '2027', label: 'Aarav & Priya (Couple)' },
-  sutradhar: { pin: '1101', label: 'Ananya (Sutradhar)' },
-} as const;
 
 interface NewManifestationInput {
   title: string;
@@ -101,13 +104,23 @@ interface SankalpaContextValue {
   state: SankalpaState;
   auth: AuthSession | null;
   isAdmin: boolean;
+  isCloudBackend: boolean;
   confettiTrigger: number;
   toast: ToastMessage | null;
   dismissToast: () => void;
   showToast: (title: string, subtitle?: string) => void;
-  loginAsGuest: (name: string, phone?: string) => void;
-  loginAsAdmin: (type: 'couple' | 'sutradhar', pin: string) => { ok: boolean; error?: string };
-  logout: () => void;
+  registerWithEmail: (payload: RegisterPayload) => Promise<AuthResult>;
+  loginWithEmail: (email: string, password: string, portal?: 'guest' | 'admin') => Promise<AuthResult>;
+  loginWithAdminPin: (type: 'couple' | 'sutradhar', pin: string) => Promise<AuthResult>;
+  loginWithGoogle: (
+    portal: 'guest' | 'admin',
+    adminRoleType?: 'couple' | 'sutradhar',
+    adminInviteCode?: string,
+    localSelectedAccount?: GoogleAccountProfile
+  ) => Promise<AuthResult>;
+  loginQuickGuest: (name?: string) => void;
+  requestPasswordReset: (email: string) => Promise<{ ok: boolean; message: string }>;
+  logout: () => Promise<void>;
   unlockPassByCode: (code: string) => boolean;
   addManifestation: (input: NewManifestationInput) => void;
   togglePublishToPatrika: (itemId: string) => void;
@@ -141,21 +154,8 @@ function loadState(): SankalpaState {
   }
 }
 
-function loadAuth(): AuthSession | null {
-  try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as AuthSession;
-    if (!parsed || !parsed.role) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
 function generatePassCode(): string {
-  const num = Math.floor(1000 + Math.random() * 9000);
-  return `SNK-LIFAFA-${num}`;
+  return `SNK-LIFAFA-${Math.floor(1000 + Math.random() * 9000)}`;
 }
 
 function todayISO(): string {
@@ -164,30 +164,48 @@ function todayISO(): string {
 
 export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<SankalpaState>(loadState);
-  const [auth, setAuth] = useState<AuthSession | null>(loadAuth);
+  const [auth, setAuth] = useState<AuthSession | null>(loadStoredSession);
   const [confettiTrigger, setConfettiTrigger] = useState(0);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const ignoreNextBroadcast = useRef(false);
 
   const isAdmin = auth?.role === 'admin-couple' || auth?.role === 'admin-sutradhar';
 
+  // Persist local state + multi-tab BroadcastChannel sync
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       // ignore
     }
+    if (!ignoreNextBroadcast.current) {
+      registryBackend.broadcastLocalChange(state);
+    }
+    ignoreNextBroadcast.current = false;
   }, [state]);
 
+  // Listen for real-time updates from sibling tabs (Local Backend Mode)
   useEffect(() => {
-    try {
-      if (auth) {
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(auth));
-      } else {
-        localStorage.removeItem(AUTH_STORAGE_KEY);
-      }
-    } catch {
-      // ignore
-    }
+    return registryBackend.subscribeLocalRealtime((incoming) => {
+      ignoreNextBroadcast.current = true;
+      setState(incoming);
+    });
+  }, []);
+
+  // Observe Firebase Auth state when Cloud Mode is enabled
+  useEffect(() => {
+    return authBackend.subscribeAuth((session) => {
+      setAuth(session);
+    });
+  }, []);
+
+  // Subscribe to real-time Cloud Firestore snapshots when signed in + Cloud Mode enabled
+  useEffect(() => {
+    if (!auth || !registryBackend.isCloudMode) return;
+    return registryBackend.subscribeCloudState(auth, (patch) => {
+      ignoreNextBroadcast.current = true;
+      setState((prev) => ({ ...prev, ...patch }));
+    });
   }, [auth]);
 
   const showToast = useCallback((title: string, subtitle?: string) => {
@@ -205,48 +223,102 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const dismissToast = useCallback(() => setToast(null), []);
   const triggerConfetti = useCallback(() => setConfettiTrigger((c) => c + 1), []);
 
-  const attachPassToGuestSession = useCallback((passId: string) => {
+  const attachPassToUser = useCallback((passId: string) => {
     setAuth((prev) => {
       if (!prev) return prev;
       if (prev.myPassIds.includes(passId)) return prev;
-      return { ...prev, myPassIds: [passId, ...prev.myPassIds] };
+      const updated = { ...prev, myPassIds: [passId, ...prev.myPassIds] };
+      saveStoredSession(updated);
+      void authBackend.persistGuestPassLink(prev.uid, passId);
+      return updated;
     });
   }, []);
 
-  const loginAsGuest = useCallback(
-    (name: string, phone?: string) => {
-      const cleanName = name.trim() || 'Wedding Guest';
-      setAuth({
+  const registerWithEmail = useCallback(
+    async (payload: RegisterPayload): Promise<AuthResult> => {
+      const res = await authBackend.registerWithEmail(payload);
+      if (res.ok && res.session) {
+        setAuth(res.session);
+        showToast(`Welcome, ${res.session.displayName}!`, 'Account created successfully.');
+      }
+      return res;
+    },
+    [showToast]
+  );
+
+  const loginWithEmail = useCallback(
+    async (email: string, password: string, portal?: 'guest' | 'admin'): Promise<AuthResult> => {
+      const res = await authBackend.loginWithEmail(email, password, portal);
+      if (res.ok && res.session) {
+        setAuth(res.session);
+        showToast(`Welcome back, ${res.session.displayName}`);
+      }
+      return res;
+    },
+    [showToast]
+  );
+
+  const loginWithAdminPin = useCallback(
+    async (type: 'couple' | 'sutradhar', pin: string): Promise<AuthResult> => {
+      const res = await authBackend.loginWithAdminPin(type, pin);
+      if (res.ok && res.session) {
+        setAuth(res.session);
+        showToast('Admin Portal Unlocked', res.session.displayName);
+      }
+      return res;
+    },
+    [showToast]
+  );
+
+  const loginWithGoogle = useCallback(
+    async (
+      portal: 'guest' | 'admin',
+      adminRoleType?: 'couple' | 'sutradhar',
+      adminInviteCode?: string,
+      localSelectedAccount?: GoogleAccountProfile
+    ): Promise<AuthResult> => {
+      const res = await authBackend.loginWithGoogle(
+        portal,
+        adminRoleType,
+        adminInviteCode,
+        localSelectedAccount
+      );
+      if (res.ok && res.session) {
+        setAuth(res.session);
+        showToast(`Signed in with Google`, res.session.displayName);
+      }
+      return res;
+    },
+    [showToast]
+  );
+
+  const loginQuickGuest = useCallback(
+    (name?: string) => {
+      const cleanName = name?.trim() || 'Wedding Guest';
+      const session: AuthSession = {
+        uid: `uid-quick-${Date.now()}`,
         role: 'guest',
         displayName: cleanName,
-        phoneOrEmail: phone?.trim() || undefined,
+        email: '',
+        provider: 'quick-guest',
         myPassIds: [],
-      });
+        createdAt: new Date().toISOString(),
+      };
+      saveStoredSession(session);
+      setAuth(session);
       showToast(`Namaste, ${cleanName}`, 'Welcome to Aarav & Priya’s Patrika.');
     },
     [showToast]
   );
 
-  const loginAsAdmin = useCallback(
-    (type: 'couple' | 'sutradhar', pin: string): { ok: boolean; error?: string } => {
-      const expected = ADMIN_CREDENTIALS[type];
-      if (pin.trim() !== expected.pin) {
-        return { ok: false, error: 'Incorrect admin PIN. Try the demo PIN shown below.' };
-      }
-      setAuth({
-        role: type === 'couple' ? 'admin-couple' : 'admin-sutradhar',
-        displayName: expected.label,
-        myPassIds: [],
-      });
-      showToast('Admin Signed In', `Logged in as ${expected.label}`);
-      return { ok: true };
-    },
-    [showToast]
-  );
+  const requestPasswordReset = useCallback(async (email: string) => {
+    return authBackend.requestPasswordReset(email);
+  }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
+    await authBackend.signOut();
     setAuth(null);
-    showToast('Signed Out', 'Choose Guest or Admin to sign in again.');
+    showToast('Signed Out');
   }, [showToast]);
 
   const unlockPassByCode = useCallback(
@@ -254,12 +326,12 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const normalized = code.trim().toUpperCase();
       const match = state.passes.find((p) => p.passCode.toUpperCase() === normalized);
       if (!match) return false;
-      attachPassToGuestSession(match.id);
+      attachPassToUser(match.id);
       setState((prev) => ({ ...prev, activePassId: match.id }));
-      showToast('Lifafa Unlocked', `Loaded pass ${match.passCode}`);
+      showToast('Lifafa Unlocked', match.passCode);
       return true;
     },
-    [state.passes, attachPassToGuestSession, showToast]
+    [state.passes, attachPassToUser, showToast]
   );
 
   const addManifestation = useCallback(
@@ -273,48 +345,59 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         manifestedDate: todayISO(),
       };
       setState((prev) => ({ ...prev, items: [newItem, ...prev.items] }));
+      void registryBackend.syncItem(newItem);
       showToast('Dream Added', input.publishedToPatrika ? 'Live on Patrika.' : 'Saved privately.');
     },
     [state.items.length, showToast]
   );
 
   const togglePublishToPatrika = useCallback((itemId: string) => {
-    setState((prev) => ({
-      ...prev,
-      items: prev.items.map((item) =>
-        item.id === itemId ? { ...item, publishedToPatrika: !item.publishedToPatrika } : item
-      ),
-    }));
+    setState((prev) => {
+      const items = prev.items.map((item) => {
+        if (item.id !== itemId) return item;
+        const updated = { ...item, publishedToPatrika: !item.publishedToPatrika };
+        void registryBackend.syncItem(updated);
+        return updated;
+      });
+      return { ...prev, items };
+    });
   }, []);
 
   const toggleWeddingMode = useCallback(() => {
     setState((prev) => {
-      const nextUnlocked = !prev.profile.weddingModeUnlocked;
-      showToast(nextUnlocked ? 'Patrika Live' : 'Patrika Paused');
-      return {
-        ...prev,
-        profile: { ...prev.profile, weddingModeUnlocked: nextUnlocked },
+      const nextProfile = {
+        ...prev.profile,
+        weddingModeUnlocked: !prev.profile.weddingModeUnlocked,
       };
+      void registryBackend.syncProfile(nextProfile);
+      showToast(nextProfile.weddingModeUnlocked ? 'Patrika Live' : 'Patrika Paused');
+      return { ...prev, profile: nextProfile };
     });
   }, [showToast]);
 
   const acquireLock = useCallback((itemId: string, lockerName = 'Guest') => {
     const expiresAt = Date.now() + 10 * 60 * 1000;
-    setState((prev) => ({
-      ...prev,
-      items: prev.items.map((item) =>
-        item.id === itemId ? { ...item, activeLock: { lockedBy: lockerName, expiresAt } } : item
-      ),
-    }));
+    setState((prev) => {
+      const items = prev.items.map((item) => {
+        if (item.id !== itemId) return item;
+        const updated = { ...item, activeLock: { lockedBy: lockerName, expiresAt } };
+        void registryBackend.syncItem(updated);
+        return updated;
+      });
+      return { ...prev, items };
+    });
   }, []);
 
   const releaseLock = useCallback((itemId: string) => {
-    setState((prev) => ({
-      ...prev,
-      items: prev.items.map((item) =>
-        item.id === itemId ? { ...item, activeLock: undefined } : item
-      ),
-    }));
+    setState((prev) => {
+      const items = prev.items.map((item) => {
+        if (item.id !== itemId) return item;
+        const updated = { ...item, activeLock: undefined };
+        void registryBackend.syncItem(updated);
+        return updated;
+      });
+      return { ...prev, items };
+    });
   }, []);
 
   const completeOnlineClaim = useCallback(
@@ -327,6 +410,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const newPass: ShagunLifafaPass = {
         id: `pass-${Date.now()}`,
         passCode,
+        ownerUid: auth?.uid,
         guestOrPodName: input.guestName,
         isPod: false,
         familyBranch: input.familyBranch,
@@ -342,6 +426,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const newVyavahar: VyavaharEntry = {
         id: `vy-${Date.now()}`,
+        createdByUid: auth?.uid,
         guestName: input.guestName,
         familyBranch: input.familyBranch,
         channel: 'Online Claim',
@@ -352,31 +437,34 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         passCode,
       };
 
+      const claimPatch = {
+        claimedOnlineBy: input.guestName,
+        claimedOnlineBranch: input.familyBranch,
+        claimedOnlineAmount: input.amount,
+        claimedOnlineAt: nowISO,
+        activeLock: undefined,
+      };
+
       setState((prev) => ({
         ...prev,
         items: prev.items.map((item) =>
-          item.id === input.itemId
-            ? {
-                ...item,
-                claimedOnlineBy: input.guestName,
-                claimedOnlineBranch: input.familyBranch,
-                claimedOnlineAmount: input.amount,
-                claimedOnlineAt: nowISO,
-                activeLock: undefined,
-              }
-            : item
+          item.id === input.itemId ? { ...item, ...claimPatch } : item
         ),
         passes: [newPass, ...prev.passes],
         vyavahar: [newVyavahar, ...prev.vyavahar],
         activePassId: newPass.id,
       }));
 
-      attachPassToGuestSession(newPass.id);
+      void registryBackend.atomicClaimItem(input.itemId, claimPatch);
+      void registryBackend.syncPass(newPass);
+      void registryBackend.syncVyavahar(newVyavahar);
+
+      attachPassToUser(newPass.id);
       triggerConfetti();
       showToast('Blessing Confirmed!', `Lifafa ${passCode} is ready.`);
       return newPass;
     },
-    [state.items, attachPassToGuestSession, triggerConfetti, showToast]
+    [state.items, auth?.uid, attachPassToUser, triggerConfetti, showToast]
   );
 
   const contributeToPod = useCallback(
@@ -390,6 +478,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const newPass: ShagunLifafaPass = {
         id: `pass-${Date.now()}`,
         passCode,
+        ownerUid: auth?.uid,
         guestOrPodName: `${input.guestName} • ${pod.podName}`,
         isPod: true,
         familyBranch: input.familyBranch,
@@ -405,6 +494,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const newVyavahar: VyavaharEntry = {
         id: `vy-${Date.now()}`,
+        createdByUid: auth?.uid,
         guestName: `${input.guestName} (${pod.podName})`,
         familyBranch: input.familyBranch,
         channel: 'Co-Blessing Pod',
@@ -415,44 +505,50 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         passCode,
       };
 
-      setState((prev) => ({
-        ...prev,
-        items: prev.items.map((item) =>
-          item.id === input.itemId
-            ? {
-                ...item,
-                pods: item.pods.map((p) =>
-                  p.id === input.podId
-                    ? {
-                        ...p,
-                        contributions: [
-                          ...p.contributions,
-                          {
-                            id: `c-${Date.now()}`,
-                            guestName: input.guestName,
-                            familyBranch: input.familyBranch,
-                            amount: input.amount,
-                            message: input.blessingMessage,
-                            createdAt: nowISO,
-                          },
-                        ],
-                      }
-                    : p
-                ),
-              }
-            : item
-        ),
-        passes: [newPass, ...prev.passes],
-        vyavahar: [newVyavahar, ...prev.vyavahar],
-        activePassId: newPass.id,
-      }));
+      setState((prev) => {
+        const items = prev.items.map((item) => {
+          if (item.id !== input.itemId) return item;
+          const updated = {
+            ...item,
+            pods: item.pods.map((p) =>
+              p.id === input.podId
+                ? {
+                    ...p,
+                    contributions: [
+                      ...p.contributions,
+                      {
+                        id: `c-${Date.now()}`,
+                        guestName: input.guestName,
+                        familyBranch: input.familyBranch,
+                        amount: input.amount,
+                        message: input.blessingMessage,
+                        createdAt: nowISO,
+                      },
+                    ],
+                  }
+                : p
+            ),
+          };
+          void registryBackend.syncItem(updated);
+          return updated;
+        });
+        return {
+          ...prev,
+          items,
+          passes: [newPass, ...prev.passes],
+          vyavahar: [newVyavahar, ...prev.vyavahar],
+          activePassId: newPass.id,
+        };
+      });
 
-      attachPassToGuestSession(newPass.id);
+      void registryBackend.syncPass(newPass);
+      void registryBackend.syncVyavahar(newVyavahar);
+      attachPassToUser(newPass.id);
       triggerConfetti();
       showToast(`Joined ${pod.podName}!`, `${formatINR(input.amount)} added.`);
       return newPass;
     },
-    [state.items, attachPassToGuestSession, triggerConfetti, showToast]
+    [state.items, auth?.uid, attachPassToUser, triggerConfetti, showToast]
   );
 
   const createNewPod = useCallback(
@@ -489,6 +585,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const newPass: ShagunLifafaPass = {
         id: `pass-${Date.now()}`,
         passCode,
+        ownerUid: auth?.uid,
         guestOrPodName: `${input.podName} (${input.hostName})`,
         isPod: true,
         familyBranch: input.familyBranch,
@@ -504,6 +601,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const newVyavahar: VyavaharEntry = {
         id: `vy-${Date.now()}`,
+        createdByUid: auth?.uid,
         guestName: `${input.hostName} (${input.podName})`,
         familyBranch: input.familyBranch,
         channel: 'Co-Blessing Pod',
@@ -514,24 +612,30 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         passCode,
       };
 
-      setState((prev) => ({
-        ...prev,
-        items: prev.items.map((item) =>
-          item.id === input.itemId
-            ? { ...item, allowGroupPod: true, pods: [newPod, ...item.pods] }
-            : item
-        ),
-        passes: [newPass, ...prev.passes],
-        vyavahar: [newVyavahar, ...prev.vyavahar],
-        activePassId: newPass.id,
-      }));
+      setState((prev) => {
+        const items = prev.items.map((item) => {
+          if (item.id !== input.itemId) return item;
+          const updated = { ...item, allowGroupPod: true, pods: [newPod, ...item.pods] };
+          void registryBackend.syncItem(updated);
+          return updated;
+        });
+        return {
+          ...prev,
+          items,
+          passes: [newPass, ...prev.passes],
+          vyavahar: [newVyavahar, ...prev.vyavahar],
+          activePassId: newPass.id,
+        };
+      });
 
-      attachPassToGuestSession(newPass.id);
+      void registryBackend.syncPass(newPass);
+      void registryBackend.syncVyavahar(newVyavahar);
+      attachPassToUser(newPass.id);
       triggerConfetti();
       showToast(`Pod "${input.podName}" Created!`);
       return { pass: newPass, pod: newPod };
     },
-    [state.items, attachPassToGuestSession, triggerConfetti, showToast]
+    [state.items, auth?.uid, attachPassToUser, triggerConfetti, showToast]
   );
 
   const completeSmartSplit = useCallback(
@@ -558,6 +662,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const newPass: ShagunLifafaPass = {
         id: `pass-${Date.now()}`,
         passCode,
+        ownerUid: auth?.uid,
         guestOrPodName: input.guestName,
         isPod: matchedItems.length > 1,
         familyBranch: input.familyBranch,
@@ -573,6 +678,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const newVyavahar: VyavaharEntry = {
         id: `vy-${Date.now()}`,
+        createdByUid: auth?.uid,
         guestName: input.guestName,
         familyBranch: input.familyBranch,
         channel: matchedItems.length > 1 ? 'Smart Split' : 'Online Claim',
@@ -589,7 +695,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           if (!alloc) return item;
 
           if (alloc.mode === 'full-claim') {
-            return {
+            const next = {
               ...item,
               claimedOnlineBy: input.guestName,
               claimedOnlineBranch: input.familyBranch,
@@ -597,6 +703,8 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               claimedOnlineAt: nowISO,
               activeLock: undefined,
             };
+            void registryBackend.syncItem(next);
+            return next;
           }
 
           const existingPod = item.pods[0];
@@ -609,31 +717,31 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             createdAt: nowISO,
           };
 
-          if (existingPod) {
-            return {
-              ...item,
-              pods: item.pods.map((p, idx) =>
-                idx === 0 ? { ...p, contributions: [...p.contributions, newContrib] } : p
-              ),
-            };
-          }
-
-          return {
-            ...item,
-            allowGroupPod: true,
-            pods: [
-              {
-                id: `pod-auto-${Date.now()}-${item.id}`,
-                podName: 'Auspicious Shagun Pod',
-                hostName: input.guestName,
-                familyBranch: input.familyBranch,
-                targetMembers: 4,
-                inviteCode: `SHAGUN-${Math.floor(100 + Math.random() * 899)}`,
-                createdAt: nowISO,
-                contributions: [newContrib],
-              },
-            ],
-          };
+          const next = existingPod
+            ? {
+                ...item,
+                pods: item.pods.map((p, idx) =>
+                  idx === 0 ? { ...p, contributions: [...p.contributions, newContrib] } : p
+                ),
+              }
+            : {
+                ...item,
+                allowGroupPod: true,
+                pods: [
+                  {
+                    id: `pod-auto-${Date.now()}-${item.id}`,
+                    podName: 'Auspicious Shagun Pod',
+                    hostName: input.guestName,
+                    familyBranch: input.familyBranch,
+                    targetMembers: 4,
+                    inviteCode: `SHAGUN-${Math.floor(100 + Math.random() * 899)}`,
+                    createdAt: nowISO,
+                    contributions: [newContrib],
+                  },
+                ],
+              };
+          void registryBackend.syncItem(next);
+          return next;
         });
 
         return {
@@ -645,12 +753,14 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         };
       });
 
-      attachPassToGuestSession(newPass.id);
+      void registryBackend.syncPass(newPass);
+      void registryBackend.syncVyavahar(newVyavahar);
+      attachPassToUser(newPass.id);
       triggerConfetti();
       showToast('Shagun Confirmed!', `Lifafa ${passCode} unlocked.`);
       return newPass;
     },
-    [state.items, attachPassToGuestSession, triggerConfetti, showToast]
+    [state.items, auth?.uid, attachPassToUser, triggerConfetti, showToast]
   );
 
   const markFulfilledOffline = useCallback(
@@ -661,6 +771,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const nowISO = new Date().toISOString();
       const newVyavahar: VyavaharEntry = {
         id: `vy-off-${Date.now()}`,
+        createdByUid: auth?.uid,
         guestName: input.giftedBy,
         familyBranch: input.familyBranch,
         channel: 'Offline Radar',
@@ -670,40 +781,44 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         notes: input.note || 'Logged via Sutradhar Radar',
       };
 
-      setState((prev) => ({
-        ...prev,
-        items: prev.items.map((item) =>
-          item.id === input.itemId
-            ? {
-                ...item,
-                fulfilledOffline: {
-                  giftedBy: input.giftedBy,
-                  familyBranch: input.familyBranch,
-                  estimatedValue: input.estimatedValue,
-                  note: input.note,
-                  markedBy: prev.profile.sutradharName,
-                  markedAt: nowISO,
-                },
-                activeLock: undefined,
-              }
-            : item
-        ),
-        vyavahar: [newVyavahar, ...prev.vyavahar],
-      }));
+      setState((prev) => {
+        const items = prev.items.map((item) => {
+          if (item.id !== input.itemId) return item;
+          const updated = {
+            ...item,
+            fulfilledOffline: {
+              giftedBy: input.giftedBy,
+              familyBranch: input.familyBranch,
+              estimatedValue: input.estimatedValue,
+              note: input.note,
+              markedBy: prev.profile.sutradharName,
+              markedAt: nowISO,
+            },
+            activeLock: undefined,
+          };
+          void registryBackend.syncItem(updated);
+          return updated;
+        });
+        return { ...prev, items, vyavahar: [newVyavahar, ...prev.vyavahar] };
+      });
 
-      showToast('Marked Offline', `Locked on Guest Patrika.`);
+      void registryBackend.syncVyavahar(newVyavahar);
+      showToast('Marked Offline', 'Locked on Guest Patrika.');
     },
-    [state.items, showToast]
+    [state.items, auth?.uid, showToast]
   );
 
   const undoFulfilledOffline = useCallback(
     (itemId: string) => {
-      setState((prev) => ({
-        ...prev,
-        items: prev.items.map((item) =>
-          item.id === itemId ? { ...item, fulfilledOffline: undefined } : item
-        ),
-      }));
+      setState((prev) => {
+        const items = prev.items.map((item) => {
+          if (item.id !== itemId) return item;
+          const updated = { ...item, fulfilledOffline: undefined };
+          void registryBackend.syncItem(updated);
+          return updated;
+        });
+        return { ...prev, items };
+      });
       showToast('Offline Lock Released');
     },
     [showToast]
@@ -713,6 +828,7 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     (input: ManualVyavaharInput) => {
       const entry: VyavaharEntry = {
         id: `vy-man-${Date.now()}`,
+        createdByUid: auth?.uid,
         guestName: input.guestName,
         familyBranch: input.familyBranch,
         channel: input.channel,
@@ -722,9 +838,10 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         notes: input.notes,
       };
       setState((prev) => ({ ...prev, vyavahar: [entry, ...prev.vyavahar] }));
+      void registryBackend.syncVyavahar(entry);
       showToast('Offering Logged', `${input.guestName} • ${formatINR(input.amount)}`);
     },
-    [showToast]
+    [auth?.uid, showToast]
   );
 
   const setActivePassId = useCallback((passId: string) => {
@@ -748,12 +865,17 @@ export const SankalpaProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         state,
         auth,
         isAdmin,
+        isCloudBackend: registryBackend.isCloudMode,
         confettiTrigger,
         toast,
         dismissToast,
         showToast,
-        loginAsGuest,
-        loginAsAdmin,
+        registerWithEmail,
+        loginWithEmail,
+        loginWithAdminPin,
+        loginWithGoogle,
+        loginQuickGuest,
+        requestPasswordReset,
         logout,
         unlockPassByCode,
         addManifestation,

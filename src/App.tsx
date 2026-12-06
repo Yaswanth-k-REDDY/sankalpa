@@ -4,7 +4,7 @@ import { RotateCcw, Sparkles, X } from 'lucide-react';
 import { AppMode } from './types';
 import { SankalpaProvider, useSankalpa } from './context/SankalpaContext';
 import { RoleSwitcherHeader } from './components/RoleSwitcherHeader';
-import { LoginGate } from './components/LoginGate';
+import { AuthPages } from './components/AuthPages';
 import { MarigoldConfetti } from './components/Motifs';
 import { CoupleManifestationMode } from './modes/CoupleManifestationMode';
 import { GuestPatrikaMode } from './modes/GuestPatrikaMode';
@@ -83,7 +83,7 @@ const SankalpaShell: React.FC = () => {
   };
 
   if (!auth) {
-    return <LoginGate isDark={isDark} onToggleTheme={handleToggleTheme} />;
+    return <AuthPages isDark={isDark} onToggleTheme={handleToggleTheme} />;
   }
 
   return (

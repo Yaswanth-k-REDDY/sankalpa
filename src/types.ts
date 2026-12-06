@@ -1,13 +1,20 @@
 export type AppMode = 'couple' | 'guest' | 'lifafa' | 'sutradhar';
 
 export type AuthRole = 'guest' | 'admin-couple' | 'admin-sutradhar';
+export type AuthProviderKind = 'google' | 'password' | 'quick-guest';
 
 export interface AuthSession {
+  uid: string;
   role: AuthRole;
   displayName: string;
+  email: string;
   phoneOrEmail?: string;
-  /** IDs of Shagun Lifafa passes created or unlocked by this guest session */
+  photoURL?: string;
+  familyBranch?: FamilyBranch;
+  provider: AuthProviderKind;
+  /** IDs of Shagun Lifafa passes created or unlocked by this user */
   myPassIds: string[];
+  createdAt: string;
 }
 
 export type LifeChapter =
@@ -102,6 +109,7 @@ export interface ManifestationItem {
 export interface ShagunLifafaPass {
   id: string;
   passCode: string;
+  ownerUid?: string;
   guestOrPodName: string;
   isPod: boolean;
   familyBranch: FamilyBranch;
@@ -119,6 +127,7 @@ export type VyavaharChannel = 'Online Claim' | 'Co-Blessing Pod' | 'Smart Split'
 
 export interface VyavaharEntry {
   id: string;
+  createdByUid?: string;
   guestName: string;
   familyBranch: FamilyBranch;
   channel: VyavaharChannel;

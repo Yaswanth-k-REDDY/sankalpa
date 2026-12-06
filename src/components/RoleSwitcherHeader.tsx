@@ -45,7 +45,7 @@ export const RoleSwitcherHeader: React.FC<RoleSwitcherHeaderProps> = ({
   isDark,
   onToggleTheme,
 }) => {
-  const { state, auth, isAdmin, logout } = useSankalpa();
+  const { state, auth, isAdmin, isCloudBackend, logout } = useSankalpa();
   const visiblePassCount = isAdmin ? state.passes.length : auth?.myPassIds.length ?? 0;
 
   return (
@@ -124,17 +124,30 @@ export const RoleSwitcherHeader: React.FC<RoleSwitcherHeaderProps> = ({
             })}
           </nav>
 
-          {/* Right Controls: User Badge, Theme, Sign Out */}
+          {/* Right Controls: User Avatar/Badge, Theme, Sign Out */}
           <div className="order-2 md:order-3 flex items-center gap-1.5">
             {auth && (
               <span
-                className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                title={`${auth.displayName}${auth.email ? ` (${auth.email})` : ''} • ${isCloudBackend ? 'Firebase Cloud' : 'Local Vault'}`}
+                className={`hidden sm:inline-flex items-center gap-1.5 pl-1 pr-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
                   isAdmin
                     ? 'bg-[#1B5E63]/12 border-[#1B5E63]/30 text-[#1B5E63] dark:text-[#7CD7DC]'
                     : 'bg-[#E59A24]/12 border-[#D4AF37]/30 text-[#8F590A] dark:text-[#F6B93B]'
                 }`}
               >
-                {isAdmin ? 'Admin' : auth.displayName.split(' ')[0]}
+                {auth.photoURL ? (
+                  <img
+                    src={auth.photoURL}
+                    alt={auth.displayName}
+                    className="w-5 h-5 rounded-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="w-5 h-5 rounded-full bg-gradient-to-br from-[#C83E2B] to-[#E59A24] text-white text-[10px] flex items-center justify-center font-bold">
+                    {auth.displayName[0]?.toUpperCase() || 'U'}
+                  </span>
+                )}
+                <span>{isAdmin ? 'Admin' : auth.displayName.split(' ')[0]}</span>
               </span>
             )}
 

@@ -1,0 +1,696 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model — Sankalpa Indian Wedding Registry
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {uid} (matches Firebase Auth request.auth.uid)
+    // Fields:
+    //   - uid: string (required, immutable, == {uid}, 1..128 chars)
+    //   - displayName: string (required, 1..100 chars)
+    //   - email: string (required, valid email <= 254 chars; may be '' if provider == 'guest')
+    //   - phone: string | null (optional, 0..30 chars)
+    //   - photoURL: string | null (optional, valid http(s) URL <= 1000 chars or '')
+    //   - role: string (required, immutable for non-admins; 'guest' | 'admin-couple' | 'admin-sutradhar')
+    //   - familyBranch: string | null (optional, FamilyBranch enum or '')
+    //   - provider: string (required; 'google' | 'password' | 'guest')
+    //   - myPassIds: list<string> (required, max 100 IDs, each 1..100 chars)
+    //   - createdAt: string (required, immutable, ISO 8601 datetime)
+    //
+    // Collection: weddings
+    // Document ID: {weddingId}
+    // Fields:
+    //   - coupleNames: string (required, 1..120 chars)
+    //   - monogram: string (required, 1..20 chars)
+    //   - weddingDateISO: string (required, ISO 8601 datetime)
+    //   - weddingDateDisplay: string (required, 1..60 chars)
+    //   - ceremonyVenue: string (required, 1..200 chars)
+    //   - receptionVenue: string (required, 1..200 chars)
+    //   - locationShort: string (required, 1..120 chars)
+    //   - deliveryPreference: string (required, 1..500 chars)
+    //   - weddingModeUnlocked: bool (required)
+    //   - shareableSlug: string (required, 1..200 chars)
+    //   - sutradharName: string (required, 1..120 chars)
+    //
+    // Subcollection: weddings/{weddingId}/items
+    // Document ID: {itemId}
+    // Fields:
+    //   - id: string (optional, immutable if present, == {itemId}, 1..100 chars)
+    //   - code: string (required, 1..40 chars)
+    //   - title: string (required, 1..200 chars)
+    //   - brand: string (required, 1..100 chars)
+    //   - sourceStore: string (required; 'Amazon' | 'Flipkart' | 'IKEA' | 'MakeMyTrip' | 'Fabindia' | 'Custom')
+    //   - productUrl: string (required, valid http(s) URL <= 1000 chars)
+    //   - price: int | float (required, 101..100000000)
+    //   - chapter: string (required, LifeChapter enum)
+    //   - priority: string (required; 'Must-Have' | 'Dream Upgrade' | 'Group Wish')
+    //   - storyNote: string (required, 0..1000 chars)
+    //   - publishedToPatrika: bool (required)
+    //   - allowGroupPod: bool (required)
+    //   - accentIcon: string (required, AccentIcon enum)
+    //   - claimedOnlineBy: string | null (optional, 1..120 chars; set atomically with other claimedOnline* fields)
+    //   - claimedOnlineBranch: string | null (optional, FamilyBranch enum)
+    //   - claimedOnlineAmount: int | float | null (optional, 101..100000000)
+    //   - claimedOnlineAt: string | null (optional, ISO 8601 datetime)
+    //   - fulfilledOffline: map | null (optional, admin-only; { giftedBy, familyBranch, estimatedValue, note, markedBy, markedAt })
+    //   - activeLock: map | null (optional; { lockedBy, expiresAt, lockedByUid? })
+    //   - pods: list<map> (required, max 25 CoBlessingPod maps)
+    //   - manifestedDate: string (required, immutable on update, YYYY-MM-DD or ISO datetime)
+    //
+    // Subcollection: weddings/{weddingId}/passes
+    // Document ID: {passId} (immutable once created; admin delete allowed)
+    // Fields:
+    //   - id: string (optional, == {passId}, 1..100 chars)
+    //   - passCode: string (required, 4..40 chars, ^[A-Z0-9-]+$)
+    //   - ownerUid: string (required, == request.auth.uid for non-admins, 1..128 chars)
+    //   - guestOrPodName: string (required, 1..150 chars)
+    //   - isPod: bool (required)
+    //   - familyBranch: string (required, FamilyBranch enum)
+    //   - amount: int | float (required, 101..100000000)
+    //   - itemTitles: list<string> (required, 1..20 items, each 1..200 chars)
+    //   - itemCodes: list<string> (required, same length as itemTitles, each 1..40 chars)
+    //   - blessingMessage: string (required, 0..1000 chars)
+    //   - noteFormat: string (required; 'voice' | 'video' | 'written')
+    //   - noteDurationSec: int (required, 0..120)
+    //   - createdAt: string (required, ISO 8601 datetime)
+    //   - upiRef: string (required, 1..80 chars)
+    //
+    // Subcollection: weddings/{weddingId}/vyavahar
+    // Document ID: {entryId} (admin-only read/update/delete; guest create-only for online channels)
+    // Fields:
+    //   - id: string (optional, immutable if present, == {entryId}, 1..100 chars)
+    //   - guestName: string (required, 1..150 chars)
+    //   - familyBranch: string (required, FamilyBranch enum)
+    //   - channel: string (required; VyavaharChannel enum)
+    //   - itemSummary: string (required, 1..300 chars)
+    //   - amount: int | float (required, 101..100000000)
+    //   - date: string (required, YYYY-MM-DD or ISO datetime)
+    //   - notes: string | null (optional, 0..500 chars)
+    //   - passCode: string | null (optional, 0..40 chars)
+    //   - createdByUid: string (required, immutable, == request.auth.uid for non-admins, 1..128 chars)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Authentication & Authorization Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Trusted Admin Authority:
+    // 1. Custom Auth Claims (preferred, zero Firestore read cost)
+    // 2. Stored users/{auth.uid}.role (server/admin-managed only; clients can never self-assign admin)
+    function hasAdminClaim() {
+      return isAuthenticated() && (
+        request.auth.token.get('role', '') in ['admin-couple', 'admin-sutradhar'] ||
+        request.auth.token.get('admin', false) == true
+      );
+    }
+
+    function hasAdminRoleDoc() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '')
+          in ['admin-couple', 'admin-sutradhar'];
+    }
+
+    function isAdmin() {
+      return hasAdminClaim() || hasAdminRoleDoc();
+    }
+
+    // Parent existence check to prevent orphaned subcollection writes
+    // Supports both existing weddings and atomic initial seeding write batches
+    function weddingExistsOrCreating(weddingId) {
+      return exists(/databases/$(database)/documents/weddings/$(weddingId)) ||
+        existsAfter(/databases/$(database)/documents/weddings/$(weddingId));
+    }
+
+    // ===============================================================
+    // Generic Validation Helper Functions
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, field, minLen, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && data[field].size() >= minLen && data[field].size() <= maxLen);
+    }
+
+    function isOptionalMatchingId(data, docId) {
+      return !('id' in data) || (data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 100);
+    }
+
+    function isValidNumberInRange(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() >= 8 &&
+        url.size() <= 1000 &&
+        (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 254 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidIsoDateTime(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})?$');
+    }
+
+    function isValidIsoDate(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidDateOrDateTime(dateStr) {
+      return isValidIsoDate(dateStr) || isValidIsoDateTime(dateStr);
+    }
+
+    // ===============================================================
+    // Domain Enum Validators
+    // ===============================================================
+
+    function isValidRole(role) {
+      return role is string && role in ['guest', 'admin-couple', 'admin-sutradhar'];
+    }
+
+    function isValidProvider(provider) {
+      return provider is string && provider in ['google', 'password', 'guest'];
+    }
+
+    function isValidFamilyBranch(branch) {
+      return branch is string && branch in [
+        "Bride's Immediate Family",
+        "Bride's Mama Side",
+        "Bride's Bua / Chacha Side",
+        "Groom's Immediate Family",
+        "Groom's Cousins",
+        "Groom's College Friends",
+        "Bride's Friends",
+        'Work & Colleagues',
+        'Family Friends'
+      ];
+    }
+
+    function isValidLifeChapter(chapter) {
+      return chapter is string && chapter in [
+        'First Kitchen',
+        'Cozy Home Sanctuary',
+        'Honeymoon Escape',
+        'Tech & Work Nest'
+      ];
+    }
+
+    function isValidPriorityTag(priority) {
+      return priority is string && priority in ['Must-Have', 'Dream Upgrade', 'Group Wish'];
+    }
+
+    function isValidSourceStore(store) {
+      return store is string && store in ['Amazon', 'Flipkart', 'IKEA', 'MakeMyTrip', 'Fabindia', 'Custom'];
+    }
+
+    function isValidAccentIcon(icon) {
+      return icon is string && icon in [
+        'coffee', 'utensils', 'sparkles', 'plane', 'book',
+        'bed', 'washer', 'speaker', 'lamp', 'camera'
+      ];
+    }
+
+    function isValidNoteFormat(fmt) {
+      return fmt is string && fmt in ['voice', 'video', 'written'];
+    }
+
+    function isValidVyavaharChannel(channel) {
+      return channel is string && channel in [
+        'Online Claim',
+        'Co-Blessing Pod',
+        'Smart Split',
+        'Offline Radar',
+        'Mandap Lifafa'
+      ];
+    }
+
+    // ===============================================================
+    // Domain Document & Nested Structure Validators
+    // (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      let allowed = [
+        'uid', 'displayName', 'email', 'phone', 'photoURL',
+        'role', 'familyBranch', 'provider', 'myPassIds', 'createdAt'
+      ];
+      let required = ['uid', 'displayName', 'email', 'role', 'provider', 'myPassIds', 'createdAt'];
+
+      return data.keys().hasOnly(allowed) &&
+        data.keys().hasAll(required) &&
+        data.uid is string && data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        isNonEmptyString(data.displayName, 100) &&
+        isValidRole(data.role) &&
+        isValidProvider(data.provider) &&
+        (
+          (data.provider == 'guest' && (data.email == '' || isValidEmail(data.email))) ||
+          (data.provider != 'guest' && isValidEmail(data.email))
+        ) &&
+        isOptionalBoundedString(data, 'phone', 0, 30) &&
+        (
+          !('photoURL' in data) ||
+          data.photoURL == null ||
+          data.photoURL == '' ||
+          isValidUrl(data.photoURL)
+        ) &&
+        (
+          !('familyBranch' in data) ||
+          data.familyBranch == null ||
+          data.familyBranch == '' ||
+          isValidFamilyBranch(data.familyBranch)
+        ) &&
+        data.myPassIds is list &&
+        data.myPassIds.size() <= 100 &&
+        (
+          data.myPassIds.size() == 0 ||
+          (
+            isNonEmptyString(data.myPassIds[0], 100) &&
+            isNonEmptyString(data.myPassIds[data.myPassIds.size() - 1], 100)
+          )
+        ) &&
+        isValidIsoDateTime(data.createdAt);
+    }
+
+    function isValidWedding(data) {
+      let allFields = [
+        'coupleNames', 'monogram', 'weddingDateISO', 'weddingDateDisplay',
+        'ceremonyVenue', 'receptionVenue', 'locationShort', 'deliveryPreference',
+        'weddingModeUnlocked', 'shareableSlug', 'sutradharName'
+      ];
+
+      return data.keys().hasOnly(allFields) &&
+        data.keys().hasAll(allFields) &&
+        isNonEmptyString(data.coupleNames, 120) &&
+        isNonEmptyString(data.monogram, 20) &&
+        isValidIsoDateTime(data.weddingDateISO) &&
+        isNonEmptyString(data.weddingDateDisplay, 60) &&
+        isNonEmptyString(data.ceremonyVenue, 200) &&
+        isNonEmptyString(data.receptionVenue, 200) &&
+        isNonEmptyString(data.locationShort, 120) &&
+        isNonEmptyString(data.deliveryPreference, 500) &&
+        data.weddingModeUnlocked is bool &&
+        isNonEmptyString(data.shareableSlug, 200) &&
+        isNonEmptyString(data.sutradharName, 120);
+    }
+
+    function isValidPodContribution(c) {
+      let fields = ['id', 'guestName', 'familyBranch', 'amount', 'message', 'createdAt'];
+      return c is map &&
+        c.keys().hasAll(fields) &&
+        c.keys().hasOnly(fields) &&
+        isNonEmptyString(c.id, 80) &&
+        isNonEmptyString(c.guestName, 100) &&
+        isValidFamilyBranch(c.familyBranch) &&
+        isValidNumberInRange(c.amount, 100, 100000000) &&
+        isBoundedString(c.message, 0, 500) &&
+        isValidIsoDateTime(c.createdAt);
+    }
+
+    function isValidPod(pod) {
+      let fields = [
+        'id', 'podName', 'hostName', 'familyBranch',
+        'targetMembers', 'contributions', 'inviteCode', 'createdAt'
+      ];
+      return pod is map &&
+        pod.keys().hasAll(fields) &&
+        pod.keys().hasOnly(fields) &&
+        isNonEmptyString(pod.id, 80) &&
+        isNonEmptyString(pod.podName, 100) &&
+        isNonEmptyString(pod.hostName, 100) &&
+        isValidFamilyBranch(pod.familyBranch) &&
+        pod.targetMembers is int && pod.targetMembers >= 2 && pod.targetMembers <= 50 &&
+        isNonEmptyString(pod.inviteCode, 40) &&
+        isValidIsoDateTime(pod.createdAt) &&
+        pod.contributions is list &&
+        pod.contributions.size() >= 1 &&
+        pod.contributions.size() <= 100 &&
+        isValidPodContribution(pod.contributions[0]) &&
+        isValidPodContribution(pod.contributions[pod.contributions.size() - 1]);
+    }
+
+    function isValidFulfilledOffline(data) {
+      let fields = ['giftedBy', 'familyBranch', 'estimatedValue', 'note', 'markedBy', 'markedAt'];
+      return !('fulfilledOffline' in data) ||
+        data.fulfilledOffline == null ||
+        (
+          data.fulfilledOffline is map &&
+          data.fulfilledOffline.keys().hasAll(fields) &&
+          data.fulfilledOffline.keys().hasOnly(fields) &&
+          isNonEmptyString(data.fulfilledOffline.giftedBy, 120) &&
+          isValidFamilyBranch(data.fulfilledOffline.familyBranch) &&
+          isValidNumberInRange(data.fulfilledOffline.estimatedValue, 101, 100000000) &&
+          isBoundedString(data.fulfilledOffline.note, 0, 500) &&
+          isNonEmptyString(data.fulfilledOffline.markedBy, 120) &&
+          isValidIsoDateTime(data.fulfilledOffline.markedAt)
+        );
+    }
+
+    function isValidActiveLock(data) {
+      return !('activeLock' in data) ||
+        data.activeLock == null ||
+        (
+          data.activeLock is map &&
+          data.activeLock.keys().hasAll(['lockedBy', 'expiresAt']) &&
+          data.activeLock.keys().hasOnly(['lockedBy', 'expiresAt', 'lockedByUid']) &&
+          isNonEmptyString(data.activeLock.lockedBy, 120) &&
+          data.activeLock.expiresAt is int &&
+          data.activeLock.expiresAt > 0 &&
+          (
+            !('lockedByUid' in data.activeLock) ||
+            isNonEmptyString(data.activeLock.lockedByUid, 128)
+          )
+        );
+    }
+
+    function hasNoOnlineClaim(data) {
+      return (!('claimedOnlineBy' in data) || data.claimedOnlineBy == null) &&
+        (!('claimedOnlineBranch' in data) || data.claimedOnlineBranch == null) &&
+        (!('claimedOnlineAmount' in data) || data.claimedOnlineAmount == null) &&
+        (!('claimedOnlineAt' in data) || data.claimedOnlineAt == null);
+    }
+
+    function hasCompleteOnlineClaim(data) {
+      return ('claimedOnlineBy' in data && isNonEmptyString(data.claimedOnlineBy, 120)) &&
+        ('claimedOnlineBranch' in data && isValidFamilyBranch(data.claimedOnlineBranch)) &&
+        ('claimedOnlineAmount' in data && isValidNumberInRange(data.claimedOnlineAmount, 101, 100000000)) &&
+        ('claimedOnlineAt' in data && isValidIsoDateTime(data.claimedOnlineAt));
+    }
+
+    function isValidItem(data, itemId) {
+      let allowed = [
+        'id', 'code', 'title', 'brand', 'sourceStore', 'productUrl', 'price',
+        'chapter', 'priority', 'storyNote', 'publishedToPatrika', 'allowGroupPod',
+        'accentIcon', 'claimedOnlineBy', 'claimedOnlineBranch', 'claimedOnlineAmount',
+        'claimedOnlineAt', 'fulfilledOffline', 'activeLock', 'pods', 'manifestedDate'
+      ];
+      let required = [
+        'code', 'title', 'brand', 'sourceStore', 'productUrl', 'price',
+        'chapter', 'priority', 'storyNote', 'publishedToPatrika', 'allowGroupPod',
+        'accentIcon', 'pods', 'manifestedDate'
+      ];
+
+      return data.keys().hasOnly(allowed) &&
+        data.keys().hasAll(required) &&
+        isOptionalMatchingId(data, itemId) &&
+        isNonEmptyString(data.code, 40) &&
+        isNonEmptyString(data.title, 200) &&
+        isNonEmptyString(data.brand, 100) &&
+        isValidSourceStore(data.sourceStore) &&
+        isValidUrl(data.productUrl) &&
+        isValidNumberInRange(data.price, 101, 100000000) &&
+        isValidLifeChapter(data.chapter) &&
+        isValidPriorityTag(data.priority) &&
+        isBoundedString(data.storyNote, 0, 1000) &&
+        data.publishedToPatrika is bool &&
+        data.allowGroupPod is bool &&
+        isValidAccentIcon(data.accentIcon) &&
+        (hasNoOnlineClaim(data) || hasCompleteOnlineClaim(data)) &&
+        isValidFulfilledOffline(data) &&
+        isValidActiveLock(data) &&
+        data.pods is list &&
+        data.pods.size() <= 25 &&
+        (
+          data.pods.size() == 0 ||
+          (isValidPod(data.pods[0]) && isValidPod(data.pods[data.pods.size() - 1]))
+        ) &&
+        isValidDateOrDateTime(data.manifestedDate);
+    }
+
+    function isValidGuestItemUpdate() {
+      let guestFields = [
+        'activeLock',
+        'claimedOnlineBy',
+        'claimedOnlineBranch',
+        'claimedOnlineAmount',
+        'claimedOnlineAt',
+        'pods'
+      ];
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let lockBeingSet = affected.hasAny(['activeLock']) &&
+        'activeLock' in request.resource.data &&
+        request.resource.data.activeLock != null;
+      let existingActiveLock = 'activeLock' in resource.data &&
+        resource.data.activeLock != null &&
+        resource.data.activeLock.expiresAt > request.time.toMillis();
+
+      return resource.data.publishedToPatrika == true &&
+        // Cannot touch items already fulfilled offline or already claimed online
+        (!('fulfilledOffline' in resource.data) || resource.data.fulfilledOffline == null) &&
+        (!('claimedOnlineBy' in resource.data) || resource.data.claimedOnlineBy == null) &&
+        // Restrict strictly to claim / lock / pod fields
+        affected.size() >= 1 &&
+        affected.hasOnly(guestFields) &&
+        // Prevent lock hijacking when lockedByUid is present on an active lock
+        (
+          !existingActiveLock ||
+          !('lockedByUid' in resource.data.activeLock) ||
+          resource.data.activeLock.lockedByUid == request.auth.uid
+        ) &&
+        // Prevent permanent lock griefing (max 15 minutes from server time) & lock spoofing
+        (
+          !lockBeingSet ||
+          (
+            request.resource.data.activeLock.expiresAt > request.time.toMillis() &&
+            request.resource.data.activeLock.expiresAt <= request.time.toMillis() + 900000 &&
+            (
+              !('lockedByUid' in request.resource.data.activeLock) ||
+              request.resource.data.activeLock.lockedByUid == request.auth.uid
+            )
+          )
+        ) &&
+        // Prevent deleting existing pods or bulk-spamming multiple pods in one write
+        (
+          !affected.hasAny(['pods']) ||
+          (
+            request.resource.data.pods.size() >= resource.data.pods.size() &&
+            request.resource.data.pods.size() <= resource.data.pods.size() + 1
+          )
+        );
+    }
+
+    function isValidPass(data, passId) {
+      let allowed = [
+        'id', 'passCode', 'ownerUid', 'guestOrPodName', 'isPod', 'familyBranch',
+        'amount', 'itemTitles', 'itemCodes', 'blessingMessage',
+        'noteFormat', 'noteDurationSec', 'createdAt', 'upiRef'
+      ];
+      let required = [
+        'passCode', 'ownerUid', 'guestOrPodName', 'isPod', 'familyBranch',
+        'amount', 'itemTitles', 'itemCodes', 'blessingMessage',
+        'noteFormat', 'noteDurationSec', 'createdAt', 'upiRef'
+      ];
+
+      return data.keys().hasOnly(allowed) &&
+        data.keys().hasAll(required) &&
+        isOptionalMatchingId(data, passId) &&
+        data.passCode is string &&
+        data.passCode.size() >= 4 &&
+        data.passCode.size() <= 40 &&
+        data.passCode.matches('^[A-Z0-9-]+$') &&
+        isNonEmptyString(data.ownerUid, 128) &&
+        isNonEmptyString(data.guestOrPodName, 150) &&
+        data.isPod is bool &&
+        isValidFamilyBranch(data.familyBranch) &&
+        isValidNumberInRange(data.amount, 101, 100000000) &&
+        data.itemTitles is list &&
+        data.itemTitles.size() >= 1 &&
+        data.itemTitles.size() <= 20 &&
+        isNonEmptyString(data.itemTitles[0], 200) &&
+        isNonEmptyString(data.itemTitles[data.itemTitles.size() - 1], 200) &&
+        data.itemCodes is list &&
+        data.itemCodes.size() == data.itemTitles.size() &&
+        isNonEmptyString(data.itemCodes[0], 40) &&
+        isNonEmptyString(data.itemCodes[data.itemCodes.size() - 1], 40) &&
+        isBoundedString(data.blessingMessage, 0, 1000) &&
+        isValidNoteFormat(data.noteFormat) &&
+        data.noteDurationSec is int && data.noteDurationSec >= 0 && data.noteDurationSec <= 120 &&
+        isValidIsoDateTime(data.createdAt) &&
+        isNonEmptyString(data.upiRef, 80);
+    }
+
+    function isValidVyavahar(data, entryId) {
+      let allowed = [
+        'id', 'guestName', 'familyBranch', 'channel', 'itemSummary',
+        'amount', 'date', 'notes', 'passCode', 'createdByUid'
+      ];
+      let required = [
+        'guestName', 'familyBranch', 'channel', 'itemSummary',
+        'amount', 'date', 'createdByUid'
+      ];
+
+      return data.keys().hasOnly(allowed) &&
+        data.keys().hasAll(required) &&
+        isOptionalMatchingId(data, entryId) &&
+        isNonEmptyString(data.guestName, 150) &&
+        isValidFamilyBranch(data.familyBranch) &&
+        isValidVyavaharChannel(data.channel) &&
+        isNonEmptyString(data.itemSummary, 300) &&
+        isValidNumberInRange(data.amount, 101, 100000000) &&
+        isValidDateOrDateTime(data.date) &&
+        isOptionalBoundedString(data, 'notes', 0, 500) &&
+        isOptionalBoundedString(data, 'passCode', 0, 40) &&
+        isNonEmptyString(data.createdByUid, 128);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User Profiles (Contains PII: email, phone — strictly owner or admin)
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin();
+
+      // Regular users may only create their own doc with role == 'guest'
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        (
+          (isOwner(uid) && uidUnchanged() && request.resource.data.role == 'guest') ||
+          isAdmin()
+        );
+
+      // Role, uid, and createdAt are immutable for non-admin users
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, uid) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        (
+          (isOwner(uid) && isDocOwner() && areImmutableFieldsUnchanged(['role'])) ||
+          isAdmin()
+        );
+
+      allow delete: if false;
+    }
+
+    // 2. Wedding Profiles (Signed-in users can get by ID; admins manage)
+    match /weddings/{weddingId} {
+      allow get: if isAuthenticated();
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidWedding(request.resource.data);
+      allow update: if isAdmin() && isValidWedding(request.resource.data);
+      allow delete: if isAdmin();
+
+      // 3. Manifestation Items
+      match /items/{itemId} {
+        // Guests may ONLY read published items; admins read all (including drafts & offline)
+        // Guest branch is placed first so guest queries short-circuit without an extra admin lookup
+        allow read: if (isAuthenticated() && resource.data.publishedToPatrika == true) ||
+          isAdmin();
+
+        allow create: if isAdmin() &&
+          weddingExistsOrCreating(weddingId) &&
+          isValidItem(request.resource.data, itemId);
+
+        // Both admin and guest updates pass through full isValidItem validation
+        allow update: if isAuthenticated() &&
+          isValidItem(request.resource.data, itemId) &&
+          (!('id' in resource.data) || areImmutableFieldsUnchanged(['id'])) &&
+          areImmutableFieldsUnchanged(['manifestedDate']) &&
+          (isValidGuestItemUpdate() || isAdmin());
+
+        allow delete: if isAdmin();
+      }
+
+      // 4. Shagun Lifafa QR Passes (Privacy-critical: owner or admin ONLY)
+      match /passes/{passId} {
+        allow read: if (isAuthenticated() && resource.data.ownerUid == request.auth.uid) ||
+          isAdmin();
+
+        allow create: if isAuthenticated() &&
+          weddingExistsOrCreating(weddingId) &&
+          isValidPass(request.resource.data, passId) &&
+          (request.resource.data.ownerUid == request.auth.uid || isAdmin());
+
+        // Immutable once created
+        allow update: if false;
+        allow delete: if isAdmin();
+      }
+
+      // 5. Vyavahar Family Offerings Ledger (Strictly admin-only read/update/delete)
+      match /vyavahar/{entryId} {
+        allow read: if isAdmin();
+
+        // Guests may only append online blessing ledger entries attributed to themselves
+        allow create: if isAuthenticated() &&
+          weddingExistsOrCreating(weddingId) &&
+          isValidVyavahar(request.resource.data, entryId) &&
+          (
+            (
+              request.resource.data.createdByUid == request.auth.uid &&
+              request.resource.data.channel in ['Online Claim', 'Co-Blessing Pod', 'Smart Split']
+            ) ||
+            isAdmin()
+          );
+
+        allow update: if isAdmin() &&
+          isValidVyavahar(request.resource.data, entryId) &&
+          (!('id' in resource.data) || areImmutableFieldsUnchanged(['id'])) &&
+          areImmutableFieldsUnchanged(['createdByUid']);
+
+        allow delete: if isAdmin();
+      }
+    }
+
+    // Default deny fallback for all other collections and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
