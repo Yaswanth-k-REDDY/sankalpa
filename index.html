@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('sankalpa_color_scheme');
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (saved === 'dark') {
+          if (meta) meta.content = 'dark';
+          document.documentElement.classList.add('dark');
+        } else if (saved === 'light') {
+          if (meta) meta.content = 'light';
+          document.documentElement.classList.remove('dark');
+        } else {
+          // Default to Warm Ivory Silk light mode for wedding Patrika elegance, while allowing toggle
+          if (meta) meta.content = 'light';
+          document.documentElement.classList.remove('dark');
+        }
+      } catch (e) { }
+    })();
+  </script>
+  <title>Sankalpa — Everyday Manifestation to Indian Wedding Blessing Registry</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,500;1,600&family=Playfair+Display:ital,wght@0,500;0,600;0,700;0,800;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet" />
+</head>
+
+<body class="antialiased selection:bg-[#E59A24]/30">
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+
+</html>
